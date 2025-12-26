@@ -10,8 +10,8 @@ UINT32
 hexToBGRA(UINT32 hex)
 {
     UINT8 r = (hex >> 16) & 0xFF;
-    UINT8 g = (hex >> 8)  & 0xFF;
-    UINT8 b =  hex        & 0xFF;
+    UINT8 g = (hex >> 8) & 0xFF;
+    UINT8 b = hex & 0xFF;
 
     return (r << 16) | (g << 8) | b;
 }
@@ -139,18 +139,17 @@ RingBufferPeekFront(
 }
 
 STATIC node mRingBufStorage[1024];
-STATIC RING_BUFFER mRing;
+STATIC RING_BUFFER snakeBuf;
 
 void DrawRect(
-    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+    UINT32 *fb,
+    UINT32 stride,
     UINT32 x,
     UINT32 y,
     UINT32 width,
     UINT32 height,
     UINT32 color)
 {
-    UINT32 *fb = (UINT32 *)Gop->Mode->FrameBufferBase;
-    UINT32 stride = Gop->Mode->Info->PixelsPerScanLine;
 
     for (UINT32 j = 0; j < height; j++)
     {
@@ -160,7 +159,6 @@ void DrawRect(
         }
     }
 }
-
 
 #define COLOR_BG hexToBGRA(0x1b242b)
 #define SNAKE hexToBGRA(0x1286e0)
@@ -172,7 +170,7 @@ UefiMain(
     IN EFI_HANDLE ImageHandle,
     IN EFI_SYSTEM_TABLE *SystemTable)
 {
-    RingBufferInit(&mRing, mRingBufStorage, sizeof(mRingBufStorage));
+    RingBufferInit(&snakeBuf, mRingBufStorage, sizeof(mRingBufStorage) / sizeof(node));
     InitRandom();
 
     EFI_STATUS Status;
@@ -193,20 +191,28 @@ UefiMain(
     UINT32 vRes = Gop->Mode->Info->VerticalResolution;
 
     EFI_INPUT_KEY Key;
-    node velocity={1,0};
-    RingBufferPushBack(&mRing, (node){0,0});
+    node velocity = {1, 0};
+    RingBufferPushBack(&snakeBuf, (node){0, 0});
 
     UINT32 cellSize = 20;
     node food = {RandomU32() % (hRes / cellSize - 1), RandomU32() % (vRes / cellSize - 1)};
-    // Print(L"%d - %d\n", (INTN)(hRes / cellSize - 1), (INTN)(vRes / cellSize - 1));
-    // Print(L"%d - %d\n", (INTN)food.x, (INTN)food.y);
 
+    UINT32 *BackBuffer;
+    UINTN BufferSize = Gop->Mode->FrameBufferSize;
+
+    gBS->AllocatePool(
+        EfiLoaderData,
+        BufferSize,
+        (VOID **)&BackBuffer);
+    UINT32 *fb = BackBuffer;
+    UINTN pixels = Gop->Mode->FrameBufferSize / sizeof(UINT32);
     while (1)
     {
-        SetMem(
-            (VOID *)Gop->Mode->FrameBufferBase,
-            Gop->Mode->FrameBufferSize,
-            COLOR_BG);
+
+        for (UINTN i = 0; i < pixels; i++)
+        {
+            fb[i] = COLOR_BG;
+        }
 
         SystemTable->ConIn->ReadKeyStroke(
             SystemTable->ConIn,
@@ -219,35 +225,58 @@ UefiMain(
 
         if ((Key.UnicodeChar == L'w' || Key.UnicodeChar == L'W') && velocity.y != 1)
         {
-            velocity=(node){0,-1};
+            velocity = (node){0, -1};
         }
         else if ((Key.UnicodeChar == L's' || Key.UnicodeChar == L'S') && velocity.y != -1)
         {
-            velocity=(node){0,1};
+            velocity = (node){0, 1};
         }
         else if ((Key.UnicodeChar == L'a' || Key.UnicodeChar == L'A') && velocity.x != 1)
         {
-            velocity=(node){-1,0};
+            velocity = (node){-1, 0};
         }
         else if ((Key.UnicodeChar == L'd' || Key.UnicodeChar == L'D') && velocity.x != -1)
         {
-            velocity=(node){1,0};
+            velocity = (node){1, 0};
         }
 
         node snakeHead;
-        RingBufferPeekFront(&mRing, &snakeHead);
+        RingBufferPeekFront(&snakeBuf, &snakeHead);
 
-        snakeHead = (node){snakeHead.x + velocity.x, snakeHead.y + velocity.y };
+        snakeHead = (node){snakeHead.x + velocity.x, snakeHead.y + velocity.y};
 
-        RingBufferPushFront(&mRing, snakeHead);
-
-        if (snakeHead.x<0 || snakeHead.x>=(hRes/cellSize) || snakeHead.y<0 || snakeHead.y>=(vRes/cellSize)){
-            RingBufferInit(&mRing, mRingBufStorage, sizeof(mRingBufStorage));
-            RingBufferPushBack(&mRing, (node){0,0});
-            velocity=(node){1,0};
+        
+        BOOLEAN reset = false;
+        
+        if (snakeHead.x < 0 || snakeHead.x >= (hRes / cellSize) || snakeHead.y < 0 || snakeHead.y >= (vRes / cellSize))
+        {
+            reset = true;
+        }
+        
+        UINTN idx = snakeBuf.Head;
+        
+        for (UINTN i = 0; i < snakeBuf.Size; i++)
+        {
+            node cell = snakeBuf.Buffer[idx];
+            if (cell.x == snakeHead.x && cell.y == snakeHead.y)
+            {
+                reset = true;
+                break;
+            }
+            idx = (idx + 1) % snakeBuf.Capacity;
+        }
+        
+        if (reset==true)
+        {
+            RingBufferInit(&snakeBuf, mRingBufStorage, sizeof(mRingBufStorage) / sizeof(node));
+            RingBufferPushBack(&snakeBuf, (node){0, 0});
+            velocity = (node){1, 0};
             continue;
         }
+        
+        RingBufferPushFront(&snakeBuf, snakeHead);
 
+        
         if (snakeHead.x == food.x && snakeHead.y == food.y)
         {
             food = (node){RandomU32() % (hRes / cellSize - 1), RandomU32() % (vRes / cellSize - 1)};
@@ -255,19 +284,22 @@ UefiMain(
         else
         {
             node _;
-            RingBufferPopBack(&mRing, &_);
+            RingBufferPopBack(&snakeBuf, &_);
         }
 
-        UINTN idx = mRing.Head;
+         idx = snakeBuf.Head;
 
-        for (UINTN i = 0; i < mRing.Size; i++)
+        for (UINTN i = 0; i < snakeBuf.Size; i++)
         {
-            node cell = mRing.Buffer[idx];
-            DrawRect(Gop, (cell.x)*cellSize, (cell.y)*cellSize, cellSize, cellSize, SNAKE);
-            idx = (idx + 1) % mRing.Capacity;
+            node cell = snakeBuf.Buffer[idx];
+            DrawRect(BackBuffer, Gop->Mode->Info->PixelsPerScanLine, (cell.x) * cellSize, (cell.y) * cellSize, cellSize, cellSize, SNAKE);
+            idx = (idx + 1) % snakeBuf.Capacity;
         }
-        DrawRect(Gop, food.x*cellSize, food.y*cellSize, cellSize, cellSize, FOOD);
-
+        DrawRect(BackBuffer, Gop->Mode->Info->PixelsPerScanLine, food.x * cellSize, food.y * cellSize, cellSize, cellSize, FOOD);
+        CopyMem(
+            (VOID *)Gop->Mode->FrameBufferBase,
+            BackBuffer,
+            BufferSize);
         gBS->Stall(100 * 1000);
     }
     return EFI_SUCCESS;
