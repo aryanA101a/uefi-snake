@@ -1,0 +1,264 @@
+#include <Uefi.h>
+#include <Library/UefiLib.h>
+#include <Library/UefiApplicationEntryPoint.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Protocol/GraphicsOutput.h>
+
+static UINT32 RngState = 0;
+
+static inline UINT64 ReadCntvct(void)
+{
+    UINT64 val;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(val));
+    return val;
+}
+
+void InitRandom(void)
+{
+    RngState = (UINT32)ReadCntvct();
+    if (RngState == 0)
+        RngState = 1;
+}
+
+UINT32 RandomU32(void)
+{
+    UINT32 x = RngState;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    RngState = x;
+    return x;
+}
+
+#define MAX_NODES 1024
+typedef struct
+{
+    UINT32 x;
+    UINT32 y;
+} node;
+
+typedef struct
+{
+    node *Buffer;
+    UINTN Capacity;
+    UINTN Head;
+    UINTN Tail;
+    UINTN Size;
+} RING_BUFFER;
+
+VOID RingBufferInit(
+    RING_BUFFER *Rb,
+    VOID *BackingMemory,
+    UINTN Capacity)
+{
+    Rb->Buffer = BackingMemory;
+    Rb->Capacity = Capacity;
+    Rb->Head = 0;
+    Rb->Tail = 0;
+    Rb->Size = 0;
+}
+
+BOOLEAN
+RingBufferPushBack(
+    RING_BUFFER *Rb,
+    node Value)
+{
+    if (Rb->Size == Rb->Capacity)
+        return FALSE;
+
+    Rb->Buffer[Rb->Tail] = Value;
+    Rb->Tail = (Rb->Tail + 1) % Rb->Capacity;
+    Rb->Size++;
+    return TRUE;
+}
+
+BOOLEAN
+RingBufferPushFront(
+    RING_BUFFER *Rb,
+    node Value)
+{
+    if (Rb->Size == Rb->Capacity)
+        return FALSE;
+
+    Rb->Head = (Rb->Head + Rb->Capacity - 1) % Rb->Capacity;
+    Rb->Buffer[Rb->Head] = Value;
+    Rb->Size++;
+    return TRUE;
+}
+
+BOOLEAN
+RingBufferPopFront(
+    RING_BUFFER *Rb,
+    node *Out)
+{
+    if (Rb->Size == 0)
+        return FALSE;
+
+    *Out = Rb->Buffer[Rb->Head];
+    Rb->Head = (Rb->Head + 1) % Rb->Capacity;
+    Rb->Size--;
+    return TRUE;
+}
+
+BOOLEAN
+RingBufferPopBack(
+    RING_BUFFER *Rb,
+    node *Out)
+{
+    if (Rb->Size == 0)
+        return FALSE;
+
+    Rb->Tail = (Rb->Tail + Rb->Capacity - 1) % Rb->Capacity;
+    *Out = Rb->Buffer[Rb->Tail];
+    Rb->Size--;
+    return TRUE;
+}
+
+BOOLEAN
+RingBufferPeekFront(
+    RING_BUFFER *Rb,
+    node *Out)
+{
+    if (Rb->Size == 0)
+        return FALSE;
+
+    *Out = Rb->Buffer[Rb->Head];
+    return TRUE;
+}
+
+STATIC node mRingBufStorage[1024];
+STATIC RING_BUFFER mRing;
+
+void DrawRect(
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop,
+    UINT32 x,
+    UINT32 y,
+    UINT32 width,
+    UINT32 height,
+    UINT32 color)
+{
+    UINT32 *fb = (UINT32 *)Gop->Mode->FrameBufferBase;
+    UINT32 stride = Gop->Mode->Info->PixelsPerScanLine;
+
+    for (UINT32 j = 0; j < height; j++)
+    {
+        for (UINT32 i = 0; i < width; i++)
+        {
+            fb[(y + j) * stride + (x + i)] = color;
+        }
+    }
+}
+
+#define RED 0x000000FF
+#define GREEN 0x0000FF00
+#define BLUE 0x00FF0000
+#define WHITE 0x00FFFFFF
+#define BLACK 0x00000000
+
+EFI_STATUS
+EFIAPI
+UefiMain(
+    IN EFI_HANDLE ImageHandle,
+    IN EFI_SYSTEM_TABLE *SystemTable)
+{
+    RingBufferInit(&mRing, mRingBufStorage, sizeof(mRingBufStorage));
+    InitRandom();
+
+    EFI_STATUS Status;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
+
+    Status = gBS->LocateProtocol(
+        &gEfiGraphicsOutputProtocolGuid,
+        NULL,
+        (VOID **)&Gop);
+
+    if (EFI_ERROR(Status))
+    {
+        Print(L"GOP not found\n");
+        return Status;
+    }
+
+    UINT32 hRes = Gop->Mode->Info->HorizontalResolution;
+    UINT32 vRes = Gop->Mode->Info->VerticalResolution;
+
+    EFI_INPUT_KEY Key;
+    node velocity={1,0};
+    RingBufferPushBack(&mRing, (node){0,0});
+
+    UINT32 cellSize = 20;
+    node food = {RandomU32() % (hRes / cellSize - 1), RandomU32() % (vRes / cellSize - 1)};
+    // Print(L"%d - %d\n", (INTN)(hRes / cellSize - 1), (INTN)(vRes / cellSize - 1));
+    // Print(L"%d - %d\n", (INTN)food.x, (INTN)food.y);
+
+    while (1)
+    {
+        SetMem(
+            (VOID *)Gop->Mode->FrameBufferBase,
+            Gop->Mode->FrameBufferSize,
+            0);
+
+        SystemTable->ConIn->ReadKeyStroke(
+            SystemTable->ConIn,
+            &Key);
+
+        if (Key.UnicodeChar == L'q' || Key.UnicodeChar == L'Q')
+        {
+            break;
+        }
+
+        if ((Key.UnicodeChar == L'w' || Key.UnicodeChar == L'W') && velocity.y != 1)
+        {
+            velocity=(node){0,-1};
+        }
+        else if ((Key.UnicodeChar == L's' || Key.UnicodeChar == L'S') && velocity.y != -1)
+        {
+            velocity=(node){0,1};
+        }
+        else if ((Key.UnicodeChar == L'a' || Key.UnicodeChar == L'A') && velocity.x != 1)
+        {
+            velocity=(node){-1,0};
+        }
+        else if ((Key.UnicodeChar == L'd' || Key.UnicodeChar == L'D') && velocity.x != -1)
+        {
+            velocity=(node){1,0};
+        }
+
+        node snakeHead;
+        RingBufferPeekFront(&mRing, &snakeHead);
+
+        snakeHead = (node){snakeHead.x + velocity.x, snakeHead.y + velocity.y };
+
+        RingBufferPushFront(&mRing, snakeHead);
+
+        if (snakeHead.x<0 || snakeHead.x>=(hRes/cellSize) || snakeHead.y<0 || snakeHead.y>=(vRes/cellSize)){
+            RingBufferInit(&mRing, mRingBufStorage, sizeof(mRingBufStorage));
+            RingBufferPushBack(&mRing, (node){0,0});
+            velocity=(node){1,0};
+            continue;
+        }
+
+        if (snakeHead.x == food.x && snakeHead.y == food.y)
+        {
+            food = (node){RandomU32() % (hRes / cellSize - 1), RandomU32() % (vRes / cellSize - 1)};
+        }
+        else
+        {
+            node _;
+            RingBufferPopBack(&mRing, &_);
+        }
+
+        UINTN idx = mRing.Head;
+
+        for (UINTN i = 0; i < mRing.Size; i++)
+        {
+            node cell = mRing.Buffer[idx];
+            DrawRect(Gop, (cell.x)*cellSize, (cell.y)*cellSize, cellSize, cellSize, RED);
+            idx = (idx + 1) % mRing.Capacity;
+        }
+        DrawRect(Gop, food.x*cellSize, food.y*cellSize, cellSize, cellSize, BLUE);
+
+        gBS->Stall(100 * 1000);
+    }
+    return EFI_SUCCESS;
+}
