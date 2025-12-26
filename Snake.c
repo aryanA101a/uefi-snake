@@ -5,6 +5,17 @@
 #include <Library/BaseMemoryLib.h>
 #include <Protocol/GraphicsOutput.h>
 
+STATIC
+UINT32
+hexToBGRA(UINT32 hex)
+{
+    UINT8 r = (hex >> 16) & 0xFF;
+    UINT8 g = (hex >> 8)  & 0xFF;
+    UINT8 b =  hex        & 0xFF;
+
+    return (r << 16) | (g << 8) | b;
+}
+
 static UINT32 RngState = 0;
 
 static inline UINT64 ReadCntvct(void)
@@ -150,11 +161,10 @@ void DrawRect(
     }
 }
 
-#define RED 0x000000FF
-#define GREEN 0x0000FF00
-#define BLUE 0x00FF0000
-#define WHITE 0x00FFFFFF
-#define BLACK 0x00000000
+
+#define COLOR_BG hexToBGRA(0x1b242b)
+#define SNAKE hexToBGRA(0x1286e0)
+#define FOOD hexToBGRA(0x7554e3)
 
 EFI_STATUS
 EFIAPI
@@ -196,7 +206,7 @@ UefiMain(
         SetMem(
             (VOID *)Gop->Mode->FrameBufferBase,
             Gop->Mode->FrameBufferSize,
-            0);
+            COLOR_BG);
 
         SystemTable->ConIn->ReadKeyStroke(
             SystemTable->ConIn,
@@ -253,10 +263,10 @@ UefiMain(
         for (UINTN i = 0; i < mRing.Size; i++)
         {
             node cell = mRing.Buffer[idx];
-            DrawRect(Gop, (cell.x)*cellSize, (cell.y)*cellSize, cellSize, cellSize, RED);
+            DrawRect(Gop, (cell.x)*cellSize, (cell.y)*cellSize, cellSize, cellSize, SNAKE);
             idx = (idx + 1) % mRing.Capacity;
         }
-        DrawRect(Gop, food.x*cellSize, food.y*cellSize, cellSize, cellSize, BLUE);
+        DrawRect(Gop, food.x*cellSize, food.y*cellSize, cellSize, cellSize, FOOD);
 
         gBS->Stall(100 * 1000);
     }
